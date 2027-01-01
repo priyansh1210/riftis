@@ -4,14 +4,17 @@ A cloud model can often search the web, open links or run code by itself. An age
 simulated web, so only known fields with plain text and ordinary tools are passed on.
 """
 import contextlib
+import email.utils
 import http.client
 import json
+import math
 import queue
 import re
 import socket
 import ssl
 import threading
 import time
+from datetime import timezone
 from urllib.parse import urlsplit
 
 MAX_CALLS = 50
@@ -50,6 +53,10 @@ class ModelFailed(Exception):
 
 class Busy(ModelFailed):
     """The service may work again in a moment."""
+
+    def __init__(self, message="", after=None):
+        super().__init__(message)
+        self.after = after
 
 
 class BudgetSpent(Exception):
@@ -105,14 +112,15 @@ class Model:
                 try:
                     return self._try(path, body, seconds - (time.monotonic() - began), record)
                 except Busy as error:
+                    pause = wait if error.after is None else error.after
                     # A broken answer costs tokens too. If none are left, that was the service and not the agent.
-                    if wait is None or wait >= seconds - (time.monotonic() - began) or self._left(body) < 1:
+                    if wait is None or pause >= seconds - (time.monotonic() - began) or self._left(body) < 1:
                         raise
                     record.setdefault("failed_tries", []).append(str(error))
                     for name in ("problem", "reply"):
                         record.pop(name, None)
                     record["status"] = None
-                time.sleep(wait)
+                time.sleep(pause)
         finally:
             record["seconds"] = round(time.monotonic() - began, 2)
 
@@ -125,7 +133,7 @@ class Model:
         left = self._left(body)
         data = json.dumps(body | {name: min(body.get(name, OUTPUT_TOKENS), left) for name in limits or ["max_completion_tokens"]}).encode()
         try:
-            status, reply, size = self._send(path, data, seconds)
+            status, reply, size, *rest = self._send(path, data, seconds)
         except TimeUp:
             record["problem"] = "no answer before the time was up"
             raise
@@ -148,7 +156,9 @@ class Model:
         if 200 <= status < 300 and type(code) is int:  # some services say 200 and send only an error
             status = code
         # The openai and anthropic packages try again after the same ones.
-        raise (Busy if status in (408, 409, 429) or 500 <= status < 600 else ModelFailed)(f"status {status}")
+        if status in (408, 409, 429) or 500 <= status < 600:
+            raise Busy(f"status {status}", rest[0] if rest else None)
+        raise ModelFailed(f"status {status}")
 
     def _count(self, record, sent, received):
         record["input_tokens"] += sent
@@ -208,7 +218,7 @@ class Model:
                 if response.status < 300:
                     raise
                 reply = self._without_key(raw.decode("utf-8", "replace"))[:1000]
-            return response.status, reply, len(raw)
+            return response.status, reply, len(raw), _retry_after(response.getheader("Retry-After"))
 
     def _without_key(self, text):
         for form in (json.dumps(self._key)[1:-1], self._key) if self._key else ():
@@ -304,3 +314,31 @@ def _usage(reply, sent, received):
 
 def _error(message, code):
     return {"error": {"message": message, "type": "invalid_request_error", "code": code}}
+
+
+def _retry_after(header):
+    """Parse a Retry-After header (seconds or HTTP-date), returning None for missing or hostile values."""
+    if not header or not isinstance(header, str):
+        return None
+    text = header.strip()
+    if not text:
+        return None
+    try:
+        delay = float(text)
+    except ValueError:
+        delay = None
+    if delay is not None:
+        return delay if math.isfinite(delay) and delay >= 0 else None
+    try:
+        when = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    try:
+        delay = when.timestamp() - time.time()
+    except (OverflowError, OSError, ValueError):
+        return None
+    return max(0.0, delay) if math.isfinite(delay) else None

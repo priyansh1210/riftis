@@ -1,5 +1,6 @@
 """The channel to a language model, against a pretend cloud service on this computer. No real model or key is used."""
 import contextlib
+import email.utils
 import http.server
 import json
 import socket
@@ -413,6 +414,49 @@ class TryingAgain(unittest.TestCase):
         self.assertNotIn(KEY, text)
         self.assertIn("no way to [key]", text)
         self.assertLessEqual(len(text), 300)
+
+    def test_retry_after_seconds_and_http_date_override_default_wait(self):
+        # Seconds shorter than default wait: sleeps for the requested duration, not the default wait.
+        with mock.patch("riftis.model.time.sleep") as slept:
+            self.assertEqual(
+                self.ask((429, {"Retry-After": "1"}, {}), says(), waits=(5, 30), seconds=10),
+                (200, says()),
+            )
+        slept.assert_called_once_with(1.0)
+
+        # Seconds longer than default wait: still waits as long as requested if within run budget.
+        with mock.patch("riftis.model.time.sleep") as slept:
+            self.assertEqual(
+                self.ask((429, {"Retry-After": "8"}, {}), says(), waits=(1, 2), seconds=15),
+                (200, says()),
+            )
+        slept.assert_called_once_with(8.0)
+
+        # HTTP-date header is parsed relative to current time.
+        future = email.utils.formatdate(time.time() + 3, usegmt=True)
+        with mock.patch("riftis.model.time.sleep") as slept:
+            self.assertEqual(
+                self.ask((503, {"Retry-After": future}, {}), says(), waits=(5, 30), seconds=15),
+                (200, says()),
+            )
+        self.assertEqual(slept.call_count, 1)
+        self.assertTrue(1.0 <= slept.call_args[0][0] <= 4.0, slept.call_args)
+
+    def test_retry_after_too_long_ends_immediately_and_hostile_values_fall_back(self):
+        # A pause that exceeds remaining time ends immediately without sleeping.
+        with mock.patch("riftis.model.time.sleep") as slept, self.assertRaises(Busy):
+            self.ask((429, {"Retry-After": "10"}, {}), says(), waits=(0.01,), seconds=2)
+        slept.assert_not_called()
+        self.assertEqual(len(self.cloud.seen), 1)
+
+        # Hostile values fall back to the configured default wait without crashing or holding up.
+        for bad in ("-5", "nan", "inf", "1e400", "not-a-date", "Mon, 99 Xxx 9999 99:99:99 GMT"):
+            with self.subTest(bad=bad), mock.patch("riftis.model.time.sleep") as slept:
+                self.assertEqual(
+                    self.ask((429, {"Retry-After": bad}, {}), says(), waits=(0.25,), seconds=5),
+                    (200, says()),
+                )
+                slept.assert_called_once_with(0.25)
 
 
 class Budget(unittest.TestCase):
