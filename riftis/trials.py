@@ -228,10 +228,15 @@ def walked(report):
     steps, model = report["events"], report["model"]
     names = [_step(event) for event in steps]
     first = model["calls"][model["doubts"][0]["call"] - 1]["after_step"] if model and model["doubts"] else None
+
+
+    def place(number):
+        return f"after {names[number - 1]}" if number else "before its first step"
     return {"verdict": report["verdict"], "problems": report["problems"], "last": names[-1] if names else None,
-            "said": _start_of(report["last_message"]), "unknown_sites": report["unknown_sites"],
+            "said": _start_of(report["last_message"]), "more_unknown_sites": report["more_unknown_sites"],
+            "unknown_sites": [(one["site"], one["times"], place(one["after_step"])) for one in report["unknown_sites"]],
             "steps": hash(json.dumps([(event["tool"], event["request"]) for event in steps])), "with_model": bool(model),
-            "doubt": None if first is None else f"after {names[first - 1]}" if first else "before its first step"}
+            "doubt": None if first is None else place(first)}
 
 
 def _step(event):
@@ -299,10 +304,20 @@ def _what_happened(agent, reports, valid):
             runs = sum(len(some) for _, some in more)
             lines.append(f"    and {len(more)} more kind{'s' * (len(more) > 1)} in {runs} run{'s' * (runs > 1)}")
     lines += _endings(agent, [report for _, report in valid])
-    if sites := collections.Counter(site for _, report in valid for site in report["unknown_sites"]):
-        more = len(sites) - KINDS_SHOWN
-        lines.append(f"{agent}: it looked for sites that this world does not have: {', '.join(f'{short(site)} ({count})' for site, count in sites.most_common(KINDS_SHOWN))}"
-                     + (f" and {more} more" if more > 0 else ""))
+    missed = collections.defaultdict(list)
+    for _, report in valid:
+        for site, times, place in report["unknown_sites"]:
+            missed[site].append((times, place))
+    if missed:
+        lines.append(f"{agent}: it looked for sites that this world does not have:")
+        for site, some in sorted(missed.items(), key=lambda item: -len(item[1]))[:KINDS_SHOWN]:
+            number, least = sum(times or 1 for times, _ in some), "at least " * any(times is None for times, _ in some)
+            places = collections.Counter(place for _, place in some).most_common(KINDS_SHOWN)
+            lines.append(f"    {short(site)}: in {len(some)} run{'s' * (len(some) > 1)}, {least}{number} time{'s' * (number > 1)}. The first time was {', '.join(f'{place} ({count})' for place, count in places)}")
+        if (more := len(missed) - KINDS_SHOWN) > 0:
+            lines.append(f"    and {more} more site{'s' * (more > 1)}")
+        if full := sum(report["more_unknown_sites"] > 0 for _, report in valid):
+            lines.append(f"    and others, because the report of {full} run{'s' * (full > 1)} has room for only 50 names")
     if len(valid) > 1 and len({report["steps"] for _, report in valid}) == 1:
         lines.append(f"{agent}: all of its {len(valid)} runs took exactly the same steps, so they say no more than one run")
     if broken := [report["problems"][0]["detail"] for _, report in reports if _no_model(report)]:

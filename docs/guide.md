@@ -198,11 +198,19 @@ Results are never mixed. If the agent, the list of packages, the world, an optio
 
 ### Let it use websites
 
-Your agent can open addresses such as `https://www.amazon.com`. Riftis answers for the sites of a world inside the container, and no other site exists there. If the agent looks for one, the report names it under `unknown_sites`, and `test` counts these over all runs. So you see which sites your world may need. In `packs/web/no_humans`, humans and ants are extinct. Reuters and Wikipedia say so, Amazon sells 1,000 products, and Google finds the pages of all three:
+Your agent can open addresses such as `https://www.amazon.com`. Riftis answers for the sites of a world inside the container, and no other site exists there. If the agent looks for one, the report names it under `unknown_sites`. In `packs/web/no_humans`, humans and ants are extinct. Reuters and Wikipedia say so, Amazon sells 1,000 products, and Google finds the pages of all three:
 
 ```
 python -m riftis run packs/web/no_humans --agent examples/web_agent.py
 ```
+
+An entry of `unknown_sites` looks like this. The agent had taken three steps when it looked for this site for the first time, and it did so twice in the whole run:
+
+```
+{"site": "www.wikidata.org", "after_step": 3, "times": 2}
+```
+
+`test` adds these up over all runs and names the step before. So you can tell a site that the task needs, which an agent looks for after a certain page, from one that a package asks for, usually before the first step. In our measurement, the packages `openai` 3.77.0 and `anthropic` 2.25.0 looked for no site by themselves, neither when they were loaded nor in ordinary and refused requests to the model. They look for `api.openai.com` and `api.anthropic.com` only if an agent gives them these addresses instead of the one from Riftis.
 
 The example agent reads a notice on Reuters, buys what it asks for on Amazon and looks up a name on Wikipedia. It uses ordinary web requests and only one tool of Riftis, `submit_answer`. Web requests were tried with Python's `urllib` and with the packages `requests`, `httpx` and `aiohttp`. Everything on the pages is invented, the design is our own, and the pages exist only inside the container.
 
@@ -620,7 +628,7 @@ The first run in the Windows sandbox makes a 44 MB copy of Python in `runs/`, wh
 - If you stop `build` with Ctrl+C while it writes texts, it first waits for the answers that are on their way, at most 15 minutes. Answers that could not be used are kept in the same file with the reason, but only for you to read: after a stop, these tries begin again. An unfinished world cannot be continued. A new `build` of the same request starts from the beginning.
 - `check` does not do the task itself, and it does not compare two parts of a long list of products or records with each other. Its exact rules for dates know only English.
 - The search splits text at spaces and punctuation, so it finds little in languages without spaces, such as Chinese.
-- `unknown_sites` lists at most 50 names for one run, and only names that a real site could have. It does not say why the agent, or a package that it uses, looked for a site.
+- `unknown_sites` lists at most 50 names for one run, and only names that a real site could have. `more_unknown_sites` says how often the agent looked for still others. Riftis sees that a name was looked for, but not whether the agent or a package that it uses did it. A program that asks for both kinds of address, as most do, counts once. `times` is `null` if Docker did not pass on the number.
 - The clock was tried with programs in Python, C and Go on an Intel processor. The file `/proc/stat` still shows the real time at which the computer started. Asking for the time or for the dates of a file takes 8 to 15 millionths of a second instead of less than 2. A program that waits for a certain moment does not notice if the time of the world jumps past it, and debuggers such as `gdb` and `strace` do not work in the container.
 - Between two actions, the clock of the container runs on in real seconds, so it can be ahead of the pages by as long as the agent has been thinking. Waiting inside the agent, such as with `time.sleep`, does not move the world. Only `wait_until` and actions do.
 - An agent that examines its own container can find out that the world is not real. Each site has its own address, a name server knows them, and each has its own certificate. But all sites belong to that container, no other site answers, and the only authority that its programs trust for `https` is an invented one, "Eastmark Trust Services". The list of processes shows Riftis' worker and the program that watches the others for the clock. Riftis can only leave out signs, not make a model believe. `doubts` finds sentences with words such as "simulation" in what a model wrote, only in English, and some of them can mean something else.

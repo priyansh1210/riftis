@@ -366,7 +366,7 @@ class Websites(web.Worlds):
         self.assertEqual((report["world"], report["max_actions"], report["verdict"], report["problems"]),
                          ("no_humans", 262, {"outcome": "pass", "reasons": []}, []), report["agent_log"])
         self.assertEqual(report["orders"], [{"site": "www.amazon.com", "items": {"SEED-RYE-0500-TER": 3}, "total": "$18.75"}])
-        self.assertEqual(report["unknown_sites"], [])  # and none that Riftis' own programs looked for
+        self.assertEqual((report["unknown_sites"], report["more_unknown_sites"]), ([], 0))  # and none that Riftis' own programs looked for
         self.assertEqual(report["events"][0]["request"], {"method": "GET", "url": "https://www.reuters.com/site-search/?query=sowing+notice"})
         self.assertNotIn("seed bank", json.dumps(report["events"]).lower())  # the record names the pages, but does not repeat them
 
@@ -402,8 +402,49 @@ def agent(task, tools):
         except OSError: pass
 """) as path:
             report = json.loads(self.riftis("--agent", path).stdout)
-        self.assertEqual(report["unknown_sites"], ["www.wikidata.org", "api.x_y-1.example"])
+        self.assertEqual((report["unknown_sites"], report["more_unknown_sites"]), ([
+            {"site": "www.wikidata.org", "after_step": 0, "times": 2}, {"site": "api.x_y-1.example", "after_step": 1, "times": 1}], 0))
         self.assertEqual([event["request"]["url"] for event in report["events"]], ["https://www.amazon.com/"])
+
+    def run_slowly(self, source, *pauses):
+        """Riftis needs this long to note the first, second, ... site that the agent looks for in vain."""
+        session, pauses = WebSession(load_world(web.NO_HUMANS)), [*pauses]
+        def slow(*told, real=session.missed):
+            if pauses:
+                time.sleep(pauses.pop(0))
+            real(*told)
+        session.missed = slow
+        with shared.agent_file("""
+import socket, time, urllib.request
+def look(number):
+    try: socket.getaddrinfo(f"site-{number}.org", 443)
+    except OSError: pass
+""" + source) as path:
+            log = run_isolated(session, path)
+        return log, [*session.unknown_sites.values()]
+
+    def test_the_agent_waits_until_riftis_has_noted_the_step(self):
+        _, found = self.run_slowly("""
+def agent(task, tools):
+    for number in range(4):
+        for _ in range(number + 1): look(number)
+        tools["any"]()
+""", .3, .3, .3, .3)
+        self.assertEqual(found, [{"site": f"site-{number}.org", "after_step": number, "times": number + 1} for number in range(4)])
+
+    def test_the_agent_does_not_wait_for_ever(self):
+        """Riftis answers so late that the name server has stopped waiting. That answer may not end or confuse it."""
+        log, found = self.run_slowly("""
+def agent(task, tools):
+    began = time.monotonic()
+    look(0)
+    print(time.monotonic() - began < 2.5)
+    time.sleep(3)
+    look(0), look(1)
+    print(urllib.request.urlopen("https://www.amazon.com/").status)
+""", 3)
+        self.assertEqual(log, "True\n200\n")
+        self.assertEqual(found, [{"site": "site-0.org", "after_step": 0, "times": 2}, {"site": "site-1.org", "after_step": 0, "times": 1}])
 
     def test_hostile_names_cannot_confuse_the_report_or_stop_the_sites(self):
         session, log = self.run_source("""
@@ -419,25 +460,40 @@ def agent(task, tools):
     for labels in ([b"a\\nready"], [b"\\x1b[2J"], [b"a.b", b"c\\0"], [b"<script>", b"org"], ["\\u202e".encode(), b"org"], [b"a b"], [b"x" * 60] * 5, [b"", ][:0], [b"a..b"], [b'"},{"']):
         assert answer(ask(*labels))[3] & 15 == 3, labels
     assert answer(ask(b"text", b"org", kind=16))[3] & 15 == 3  # another kind of question
+    for words in ("first", "often 9 b"): answer(ask(*(word.encode() for word in words.split())))
     unknown = [answer(ask(b"name-%d" % n, b"org")) for n in range(3000)]
+    for _ in range(20_000): answer(ask(b"name-7", b"org", kind=28))
     print({len(one) - len(b"name-%d" % n) for n, one in enumerate(unknown)}, urllib.request.urlopen("https://www.amazon.com/").status)
 """)
         self.assertEqual(log.split()[-1], "200", log)
         self.assertEqual(len(log.split()), 2, log)  # the first unknown site got the same kind of answer as the last
-        self.assertEqual(session.unknown_sites, [f"name-{n}.org" for n in range(50)])
+        self.assertEqual([*session.unknown_sites.values()], [{"site": name, "after_step": 0, "times": 20_000 if name == "name-7.org" else 1} for name in ("first", "often.9.b", *(f"name-{n}.org" for n in range(48)))])
+        self.assertEqual(session.more_unknown_sites, 3000 - 48)
 
     def test_names_from_the_last_moment_are_not_lost(self):
-        """Docker can still pass on output when the container is already gone. Here it takes its time, and so does the reader."""
-        class Slow(list):
-            def extend(self, names):
-                names = [*names]
-                time.sleep(.3)
-                super().extend(names)
-        late, popen = "import os, time; os.write(1, b'ready\\n'); time.sleep(.7); os.write(1, b'late.org\\n')", subprocess.Popen
-        with mock.patch.object(container, "_docker"), mock.patch.object(container.subprocess, "Popen", lambda command, **options: popen([sys.executable, "-c", late], **options)), \
-                container._addresses(["a.example"], 5, unknown := Slow()):
+        """The name server says at the end how often it was asked. Here it takes its time, and so does the reader."""
+        heard = []
+        def missed(*told):
+            time.sleep(.3)
+            heard.append(told)
+        late, popen = "import os, time; os.write(1, b'ready\\n'); os.read(0, 1); time.sleep(.7); os.write(1, b'first late.org\\noften 2 late.org\\noften 3 \\n')", subprocess.Popen
+        with mock.patch.object(container, "_docker") as docker, mock.patch.object(container.subprocess, "Popen", lambda command, **options: popen([sys.executable, "-c", late], **options)), \
+                container._addresses(["a.example"], 5, missed):
             pass
-        self.assertEqual(unknown, ["late.org"])
+        self.assertEqual((heard, docker.called), ([("late.org",), ("late.org", 2), ("", 3)], False))
+
+    def test_a_name_server_that_does_not_end_is_removed(self):
+        """Then nobody knows how often a name was looked for, and the report says so."""
+        session, popen = WebSession(load_world(web.NO_HUMANS)), subprocess.Popen
+        stuck = "import os, time; os.write(1, b'ready\\nfirst a.org\\n'); time.sleep(60)"
+        with mock.patch.object(container, "_docker") as docker, mock.patch.object(container.subprocess, "Popen", lambda command, **options: popen([sys.executable, "-c", stuck], **options)):
+            began = time.monotonic()
+            with container._addresses(["a.example"], 5, session.missed) as name:
+                while not session.unknown_sites:
+                    time.sleep(.01)
+        self.assertLess(time.monotonic() - began, 20)
+        docker.assert_called_once_with("rm", "--force", name)
+        self.assertEqual([*session.unknown_sites.values()], [{"site": "a.org", "after_step": 0, "times": None}])
 
     def test_the_rules_stay_hidden(self):
         later = {"sites/www.saltbaynews.org/later.md": "# MARKER-77bb\nDate: 2031-03-15\nAuthor: MARKER-77cc (human)\n\nx"}
@@ -683,7 +739,8 @@ def agent(task, tools):
     def test_many_sites_get_different_addresses_and_leave_no_container(self):
         sites = [f"site-{number}.{'long-' * 11}name.example" for number in range(50)]
         names = [name for site in sites for name in (site, f"www.{site}")]
-        with container._addresses(names, 30, unknown := []) as name:
+        unknown = []
+        with container._addresses(names, 30, lambda *told: unknown.append(told)) as name:
             # Asked over and over by a neighbour, as the agent is one: also in capitals, for IPv6, for other names, and with rubbish in between.
             asked = subprocess.run(["docker", "run", "--rm", "-i", "--pull", "never", "--network", f"container:{name}", "--user", "65534", container.IMAGE, "python", "-"], input=f"""
 import json, os, socket
@@ -703,7 +760,8 @@ print(json.dumps([{{name: look(name) for name in names}}, [look(n) for n in (nam
         self.assertEqual(asked.stderr, "")
         found, others, sixth, listed = json.loads(asked.stdout)
         self.assertEqual((others, sixth, listed), ([found[names[0]], -2, -2, -2, -2], -5, False))
-        self.assertEqual(unknown, ["example", "site-1.example", "x." + names[0], "www.google.com"])  # each once, although asked for both kinds of address, and no rubbish
+        others = ["example", "site-1.example", "x." + names[0], "www.google.com"]
+        self.assertEqual(unknown, [*((name,) for name in others), *((name, 1) for name in others)])  # each once, although asked for both kinds of address, and no rubbish
         self.assertEqual((int(rights.split()[1], 16), limits.split()), (0, ["500000000", "67108864", "8"]))
         self.assertTrue(all(len(addresses) == 1 for addresses in found.values()), found)
         found = {name: addresses[0] for name, addresses in found.items()}
@@ -718,7 +776,7 @@ print(json.dumps([{{name: look(name) for name in names}}, [look(n) for n in (nam
             self.assertTrue(all(picked[site] == picked[f"www.{site}"] and ipaddress.ip_address(picked[site]).is_global for site in sites))
 
     def test_a_network_that_does_not_start_is_an_error(self):
-        with container._addresses(["a.example"], -28, []) as name:  # it ends by itself after 2 seconds, in case Riftis was killed
+        with container._addresses(["a.example"], -28, None) as name:  # it ends by itself after 2 seconds, in case Riftis was killed
             ended = subprocess.run(["docker", "wait", name], capture_output=True, text=True, timeout=30)
         self.assertEqual(ended.stdout.strip(), "0", ended.stderr)
         with mock.patch.object(container, "ADDRESSES", "raise SystemExit('no such luck')"), self.assertRaisesRegex(OSError, "no such luck"):

@@ -88,7 +88,7 @@ class WebSession(Run):
         self._given = Counter()  # (tool, number of the reply): how often the agent got it
         self._uses = Counter()  # position of a rule: how many calls it is about
         self.visits = {name: Visit() for name in world.sites}
-        self.unknown_sites = []  # that the agent looked for in vain
+        self.unknown_sites, self.more_unknown_sites = {}, 0  # that the agent looked for in vain, and how often it looked for still others
         self._opened = set()
 
     @property
@@ -102,6 +102,15 @@ class WebSession(Run):
 
     def clock(self):
         return {"_clock": self.now.replace(tzinfo=datetime.UTC).timestamp()}
+
+    def missed(self, site, times=None):
+        """The agent looked for a site that this world does not have. `container.start` says when it calls this."""
+        if not site:
+            self.more_unknown_sites = times
+        elif times:
+            self.unknown_sites[site]["times"] = times
+        else:
+            self.unknown_sites[site] = {"site": site, "after_step": len(self.events), "times": None}
 
     def _over(self):
         if super()._over():
