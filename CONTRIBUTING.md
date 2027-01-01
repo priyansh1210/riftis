@@ -19,11 +19,13 @@ git config user.name "Your Name"
 git config user.email "your-address"
 ```
 
-Start Docker and run all tests once before you change anything. The first run downloads a Python image. Allow about 12 minutes.
+Start Docker and run all tests once before you change anything. The first run downloads a Python image.
 
 ```
-python -W error -m unittest discover -s tests
+python tests/side_by_side.py
 ```
+
+It runs the tests in parts, several at the same time, and says at the end how many ran, failed and were skipped. On a computer with 24 threads this takes about 3 minutes. A number behind the command sets how many parts run at once, for example `2` on a small computer. `python -W error -m unittest discover -s tests` runs the same tests one after the other, which takes about 12 minutes.
 
 **All tests run only on Windows at the moment.** On Linux, `test_web`, `test_random_worlds`, `test_proofread` and `test_container` cannot be loaded, `test_isolated` is skipped, and one test in `test_builder` fails. Nobody has tried macOS yet. This is [issue 12](https://github.com/priyansh1210/riftis/issues/12).
 
@@ -93,7 +95,7 @@ python -W error -m unittest discover -s tests -p test_web.py -k table
 Before you push, run all tests:
 
 ```
-python -W error -m unittest discover -s tests
+python tests/side_by_side.py
 ```
 
 If a test fails that has nothing to do with your change, do not skip it. Run it again alone, and report it in the pull request or in a new issue.
@@ -132,7 +134,7 @@ Test what you pushed in a new folder. This finds files that you forgot to commit
 ```
 git clone --branch 9-linux-container https://github.com/priyansh1210/riftis.git ../riftis-check
 cd ../riftis-check
-python -W error -m unittest discover -s tests
+python tests/side_by_side.py
 ```
 
 Then open a pull request to `main` with this text:

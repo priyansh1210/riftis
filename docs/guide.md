@@ -20,7 +20,7 @@ python -m riftis test --agent my_agent.py
 python -m riftis test packs/web/no_humans --agent my_agent.py
 python -m riftis check packs/web/harbor_ferry
 python -m riftis build request.txt my_world --model NAME --model-url https://example.com/v1
-python -m unittest discover -s tests
+python tests/side_by_side.py
 ```
 
 `test` needs your own agent file ([see below](#test-your-own-agent)). `demo` runs two scripted agents through every price world. The flawed one trusts displayed prices and overpays by INR 500 when both edits are active. The corrected one reads the checkout previews and passes every world.
