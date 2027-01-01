@@ -266,6 +266,61 @@ class Request(Building):
         self.assertIn("sentence 1 has no wish: 'Some lamps.'", self.complaint("Some lamps.", [(1, [], " ")], [(1, ["Some lamps"], "")]))
         self.assertEqual(self.read("Hello 5 friends.\nA shop.", [(1, [], "A greeting to 5 people"), (2, ["A  shop"], "")]), (["A shop"], [("Hello 5 friends.", "A greeting to 5 people")]))
 
+    def test_numbers_in_words_count_like_those_in_digits(self):
+        for request, wish in (("It has twenty lamps.", "It has 20 lamps"), ("It has 20 lamps.", "It has twenty lamps"), ("Twenty-five lamps for a thousand euros.", "25 lamps for 1,000 euros"),
+                              ("It has two hundred and five lamps.", "It has 205 lamps"), ("One of them is red, and no one buys it.", "A lamp is red and nobody buys it"),
+                              ("It is the twenty-first lamp.", "It is lamp 21"), ("Often a lamp is sixty-watt.", "Often a lamp has 60 watts")):
+            with self.subTest(request):
+                self.assertEqual(self.read(request, [(1, [wish], "")]), ([wish], []))
+        for request, wish, lost in (("It has twenty lamps.", "It has many lamps", "twenty"), ("It has twenty lamps.", "It has 25 lamps, twenty-five", "twenty"),
+                                    ("It has twenty-five lamps.", "It has 20 or 5 lamps", "twenty-five"), ("It has 20 lamps.", "It has twenty-one lamps", "20"),
+                                    ("It has Two  hundred lamps.", "It has 2 or 100 lamps", "Two  hundred"), ("It costs 1 euro.", "It costs little", "1")):
+            with self.subTest(wish):
+                self.assertIn(f"the wishes of sentence 1 have lost {lost}", self.complaint(request, [(1, [wish], "")], [(1, [request], "")]))
+        self.assertIn("and what ten means", self.complaint("Hello ten friends.\nA shop.", [(1, [], "A greeting"), (2, ["A shop"], "")], [(1, [], "A greeting to 10 people"), (2, ["A shop"], "")]))
+
+    def test_every_number_up_to_9999_in_words(self):
+        ones = "x one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+        tens = "x x twenty thirty forty fifty sixty seventy eighty ninety".split()
+        def spell(number, link, hyphen):
+            if number < 20:
+                return ones[number]
+            if number < 100:
+                return tens[number // 10] + (hyphen + ones[number % 10] if number % 10 else "")
+            size, name = (1000, "thousand") if number > 999 else (100, "hundred")
+            return f"{spell(number // size, link, hyphen)} {name}" + (f"{link if number % size < 100 else ' '}{spell(number % size, link, hyphen)}" if number % size else "")
+        self.assertEqual((spell(2027, " and ", "-"), spell(4100, " ", " ")), ("two thousand and twenty-seven", "four thousand one hundred"))
+        for link, hyphen in ((" and ", "-"), (" ", " "), (" and\n", "\u2011")):
+            for number in range(1, 10_000):
+                words = spell(number, link, hyphen)
+                self.assertEqual(drafting._numbers(f"about {words}, or"), [(str(number), words)])
+        for number in range(1, 100):  # two numbers stay two
+            for other in (3, 20, 47, 200, 350):
+                one, two = f"{ones[number % 9 + 1]} hundred", spell(other, " and ", "-")
+                for between in (", ", " or ", " to "):
+                    self.assertEqual([value for value, _ in drafting._numbers(one + between + two)], [str(100 * (number % 9 + 1)), str(other)])
+        for text, values in (("from one hundred and two hundred", ["100", "200"]), ("from five thousand and two thousand", ["5000", "2000"]), ("twenty ten", ["20", "10"]),
+                             ("A hundred and a thousand", ["100", "1000"]), ("two\n      hundred", ["200"])):
+            self.assertEqual([value for value, _ in drafting._numbers(text)], values)
+        for text in ("often attended, tend, sixties, hundreds of thousands, tone, weight", "the twenty-third", ""):
+            self.assertEqual(drafting._numbers(text), [])
+
+    def test_a_name_at_the_start_of_a_sentence(self):
+        request = "The shop is called Holm. Holm sells lamps. The owner is Ada Holm. Lamps are cheap. Museum visits are free. It is in Museum Street, near the museum."
+        whole = [(1, ["The shop is called Holm"], ""), (2, ["Holm sells lamps"], ""), (3, ["The owner is Ada Holm"], ""), (4, ["The lamps are cheap"], ""), (5, ["Visits are free"], ""), (6, ["It is in Museum Street"], "")]
+        self.assertEqual(len(self.read(request, whole)[0]), 6)  # "Lamps", "The" and "Museum" are no names there
+        self.assertIn("the wishes of sentence 2 have lost Holm", self.complaint(request, [*whole[:1], (2, ["The shop sells lamps"], ""), *whole[2:]], whole))
+        with self.assertRaisesRegex(ValueError, "wish 4 names Ostby, but nothing in the plan does"):
+            read_plan(copy.deepcopy(GEAR), [*GEAR_WISHES[:3], "Ostby is open", "The owner is called Ostby"])
+
+    def test_numbers_are_found_quickly_in_hostile_text(self):
+        for text in ("twenty " * 40_000, "one" + " " * 200_000 + "hundred", "one hundred and " * 20_000, "a hundred a thousand " * 10_000, "twenty-" * 40_000):
+            began = time.monotonic()
+            drafting._missing(text[:20_000], text, set())
+            for number in range(200):  # as many wishes as there can be
+                drafting._missing(f"wish {number}", text, set())
+            self.assertLess(time.monotonic() - began, 5)
+
     def test_requests_that_cannot_be_used(self):
         for request in ("", " \n", "...", "x" * 20_001, "a\x00b", "a\x1b[2J", "a\ud800", "a product called ITEM-7"):
             with self.assertRaises(CannotBuild):
@@ -613,10 +668,11 @@ class Plan(Building):
     def test_a_limit_that_a_wish_gives_in_words(self):
         plan = copy.deepcopy(GEAR)
         plan["world"]["max_actions"] = 60
-        wishes = [*GEAR_WISHES[:3], f"{GEAR_WISHES[3]}, and the agent may take sixty steps"]
+        self.assertEqual(read_world(read_plan(copy.deepcopy(plan), [*GEAR_WISHES[:3], f"{GEAR_WISHES[3]}, and the agent may take sixty steps"]).files()).max_actions, 60)
+        wishes = [*GEAR_WISHES[:3], f"{GEAR_WISHES[3]}, and the agent may take five dozen steps"]
         with self.assertRaisesRegex(ValueError, "in words, explain that under assumptions with the number"):
             read_plan(copy.deepcopy(plan), wishes)
-        plan["assumptions"].append("Sixty steps are 60 actions.")
+        plan["assumptions"].append("Five dozen steps are 60 actions.")
         self.assertEqual(read_world(read_plan(plan, wishes).files()).max_actions, 60)
 
     def test_nothing_in_the_plan_gives_the_world_away(self):

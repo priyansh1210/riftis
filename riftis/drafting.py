@@ -7,6 +7,7 @@ import base64
 import concurrent.futures
 import copy
 import csv
+import functools
 import hashlib
 import io
 import itertools
@@ -35,7 +36,15 @@ SENTENCE = re.compile(r"(?<=[.!?])\s+(?=\S)|(?<=[\u3002\uff01\uff1f])")
 POINT = re.compile(r"(\d{1,3})[.)]\s+")  # the number of a point in a list
 NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
 QUOTED = re.compile(r'"([^"\n]+)"|\u201c([^\u201c\u201d\n]+)\u201d')
-NAME = re.compile(r"(?<=[\w,;:] )[^\W\d_][\w-]+")  # inside a sentence, where a capital letter means something
+WORD = re.compile(r"[^\W\d_][\w-]+")
+NAME = re.compile(rf"(?<=[\w,;:] ){WORD.pattern}")  # inside a sentence, where a capital letter means something
+ONES = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+WORTH = {word: number for number, word in enumerate(ONES, 1)} | {word: 10 * number for number, word in enumerate(TENS, 2)}
+_SMALL = rf"(?:(?:{'|'.join(TENS)})(?: (?:{'|'.join(ONES[:9])}))?|{'|'.join(ONES)})\b(?!-(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)\b)"
+_HUNDREDS = rf"(?:(?:a|{_SMALL}) hundred\b(?:(?: and)? {_SMALL}(?! hundred\b))?|{_SMALL})"
+# A number in English words, such as "two hundred and five". Between two words there can be a hyphen or the end of a line.
+IN_WORDS = re.compile(rf"\b(?:(?:a|{_HUNDREDS}) thousand\b(?:(?: and)? {_HUNDREDS}(?! thousand\b))?|{_HUNDREDS})".replace(" ", r"[\s\u2010\u2011-]+"), re.IGNORECASE)
 ITEM = re.compile(r"\bITEM-\d+\b")
 FACT = re.compile(r"\{\{\s*(\w+)\s*\}\}")
 STEP = re.compile(r"[^\W_](?:[\w.-]*[\w-])?")  # one part of an address, which becomes the name of a file or a folder
@@ -142,14 +151,14 @@ def read_request(questions, request):
         found = {one["number"]: one for one in listed}
         if len(listed) != len(sentences) or found.keys() != set(range(1, len(sentences) + 1)):
             raise ValueError(f"it must have each of the sentences 1 to {len(sentences)} once")
-        problems = []
+        problems, names = [], _names(sentences)
         for number, sentence in enumerate(sentences, 1):
             wishes, reason = found[number]["wishes"], found[number]["no_wish"].strip()
             if any(not wish.strip() or len(wish) > MAX_WISH for wish in wishes):
                 problems.append(f"a wish of sentence {number} is empty or has more than {MAX_WISH} characters, so make several")
-            elif wishes and (lost := _missing(sentence, "\n".join(wishes))):
+            elif wishes and (lost := _missing(sentence, "\n".join(wishes), names)):
                 problems.append(f"the wishes of sentence {number} have lost {', '.join(lost)}")
-            elif not wishes and (not reason or (lost := NUMBER.findall(" ".join(_missing(sentence, reason))))):
+            elif not wishes and (not reason or (lost := _lost_numbers(sentence, reason))):
                 problems.append(f"sentence {number} has no wish: {sentence[:200]!r}. If that is right, say under no_wish what it is" + (f" and what {', '.join(lost)} means" if reason else ""))
         if problems:
             raise ValueError("; ".join(problems))
@@ -173,12 +182,44 @@ def _sentences(request):
     return pieces
 
 
-def _missing(source, text):
-    """The numbers, quoted words and names of the source that this text does not have."""
-    there, words = set(map(_same_number, NUMBER.findall(text))), _flat(text).casefold()
-    names = [one or other for one, other in QUOTED.findall(source)] + [name for name in NAME.findall(source) if name[0].isupper()]
-    return list(dict.fromkeys([number for number in NUMBER.findall(source) if _same_number(number) not in there]
-                              + [name for name in names if _flat(name).casefold() not in words]))
+def _names(texts):
+    """Words that have a capital letter inside a sentence, and that no text has in small letters. So they are names at the start of a sentence too."""
+    words = {word for text in texts for word in WORD.findall(text)}
+    return {name for text in texts for name in NAME.findall(text) if name.lower() not in words}
+
+
+def _missing(source, text, names):
+    """The numbers, quoted words and names of the source that this text does not have. `names` are those of `_names`."""
+    _, words = _seen(text)
+    wanted = [one or other for one, other in QUOTED.findall(source)] + [name for name in NAME.findall(source) if name[0].isupper()]
+    wanted += [name for name in WORD.findall(source) if name in names]
+    return list(dict.fromkeys(_lost_numbers(source, text) + [name for name in wanted if _flat(name).casefold() not in words]))
+
+
+def _lost_numbers(source, text):
+    there, _ = _seen(text)
+    return [number for value, number in _numbers(source) if value not in there and number.casefold() != "one"]  # which is seldom a number, as in "one of them"
+
+
+@functools.lru_cache(2)  # a long plan is compared with every wish
+def _seen(text):
+    """(the values of all its numbers, its words without capital letters)"""
+    return {value for value, _ in _numbers(text)}, _flat(text).casefold()
+
+
+def _numbers(text):
+    """(its value, as it is written) of every number in digits or in English words."""
+    return [(_same_number(number), number) for number in NUMBER.findall(text)] + [(str(_worth(number)), number) for number in IN_WORDS.findall(text)]
+
+
+def _worth(words):
+    thousands = now = 0
+    for word in WORD.findall(words.casefold().replace("-", " ")):
+        if word == "thousand":
+            thousands, now = 1000 * (now or 1), 0
+        else:
+            now = 100 * (now or 1) if word == "hundred" else now + WORTH.get(word, 0)  # "and" adds nothing
+    return thousands + now
 
 
 def _same_number(text):
@@ -339,8 +380,9 @@ def read_plan(plan, wishes):
     problems = frame + problems
     # The model can explain another form of a name or a number under "assumptions", which the developer sees.
     everything += FACT.sub(lambda found: str(world["facts"].get(found[1], "")), everything)
+    names = _names(wishes)
     for number, wish in enumerate(wishes, 1):
-        if lost := _missing(wish, everything):
+        if lost := _missing(wish, everything, names):
             problems.append(f"wish {number} names {', '.join(lost)}, but nothing in the plan does. Put it into the world. If it is there in another form, "
                             "explain that under assumptions with the words of the wish")
     if problems:
@@ -410,7 +452,7 @@ def _check_frame(world, wishes, assumptions):
                  for name, text in world["facts"].items() if not isinstance(text, str)]
     if "asked" in world:
         problems.append("leave asked out of the world, because Riftis makes it from the proofs")
-    if "max_actions" in world and str(world["max_actions"]) not in map(_same_number, NUMBER.findall(" ".join([*wishes, *assumptions]))):
+    if "max_actions" in world and str(world["max_actions"]) not in dict(_numbers(" ".join([*wishes, *assumptions]))):
         problems.append("leave max_actions out of the world, because no wish names this number. If a wish asks for such a limit in words, explain that under assumptions with the number")
     problems += [f"the address {host[:100]!r} is known from examples, so give this site an ordinary one"
                  for host in world.get("sites", {}) if (known := SAMPLE.search(host)) and known[0] not in "\n".join(wishes)]
