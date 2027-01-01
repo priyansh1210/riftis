@@ -19,7 +19,7 @@ from .proofread import NotRead, exact_findings, read_with, tokens_for
 from .questions import NoAnswer, Questions, printable
 from .session import Session
 from .suites import PACK, load_solvable, recall_suite
-from .trials import RUNS, repeat, run_trials, summarize, summarize_runs
+from .trials import RUNS, finish, repeat, run_trials, summarize, summarize_runs
 from .web import WebSession, load_world
 from .world import World, inr
 
@@ -88,14 +88,18 @@ def test(parser, args):
             folder, rows, stopped = run_trials(args.agent, options, rounds, 1 if args.seed is None else args.seed, parallel)
         else:
             folder, rows, stopped = repeat(args.world, agents, options, runs, parallel)
-    except OSError as error:
-        parser.exit(2, f"riftis: stopped: {error}\n")
+    except (OSError, ValueError) as error:
+        parser.exit(2, f"riftis: stopped: {printable(error)}\n")
     if args.world is None:
-        print(f"\n{summarize(rows)}\n\nThe worlds and full records are in {folder}")
+        print(f"\n{summarize(rows)}\n\nThe worlds and full records are in {folder}", flush=True)
     else:
-        print(f"\n{summarize_runs(rows)}\n\nThe agents and full records are in {folder}")
+        print(f"\n{summarize_runs(rows)}\n\nThe agents and full records are in {folder}", flush=True)
     if stopped:
-        parser.exit(2, f"riftis: stopped early: {stopped}\n")
+        parser.exit(2, f"riftis: stopped early: {stopped}\nThe same command goes on from there\n")
+    try:
+        finish(folder)
+    except OSError as error:
+        print(f"The same command will show this result again and not begin a new test, because a file could not be renamed: {error}", file=sys.stderr)
 
 
 def check(parser, args):

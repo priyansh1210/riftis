@@ -1,11 +1,15 @@
 """Run an agent many times, each time in its own sandbox, and count what goes wrong."""
 import collections
 import concurrent.futures
+import contextlib
+import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -14,8 +18,10 @@ from pathlib import Path
 from .explain import short
 from .questions import printable
 from .suites import KINDS, random_worlds
+from .web import load_world
 
 RUNS = Path(__file__).resolve().parent.parent / "runs"
+UNFINISHED = "unfinished.json"  # what a test was started with; `finish` gives it another name
 ORDER = re.compile(r"\b\d{3}-\d{7}-\d{7}\b")  # the number of an order, which differs from run to run
 KINDS_SHOWN = 5  # of one problem
 ENDS = {"done": "said that everything was done", "something left": "said that something was left", "unclear": "did not say whether everything was done"}
@@ -25,54 +31,133 @@ def run_trials(agent, options, rounds, seed, parallel):
     """Run `riftis run` with this agent and these options in every random world.
 
     Returns the folder with all records, (kind, name, result) rows, and why it stopped early, if it did.
+    The same call goes on with a test that was stopped, until `finish` is called with its folder.
     """
     worlds = list(random_worlds(seed, dict.fromkeys(("price", "recall", "reserve"), rounds)))
-    folder, (agent,), options = _prepare([agent], options)
-    jobs = []
-    for name, family, arm, data, edits in worlds:
-        world = folder / f"{name}.world.json"
-        world.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        jobs.append((KINDS[family, arm], name, [world, f"--edits={edits}", agent, *options]))
-    return _run_all(folder, jobs, 1, parallel, "worlds", lambda name, report: {
-        **{part: report[part] for part in ("verdict", "evidence_missing", "problems")}, "said": _start_of(report["last_message"])})
+    size = {"--rounds": rounds, "--seed": seed, "the shopping worlds": _digest(json.dumps(worlds).encode())}
+    with _records(None, [agent], options, size) as (folder, (agent,), options):
+        jobs = []
+        for name, family, arm, data, edits in worlds:
+            world = folder / f"{name}.world.json"
+            world.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            jobs.append((KINDS[family, arm], name, [world, f"--edits={edits}", agent, *options]))
+        return _run_all(folder, jobs, 1, parallel, "worlds", lambda name, report: {
+            **{part: report[part] for part in ("verdict", "evidence_missing", "problems")}, "said": _start_of(report["last_message"])})
 
 
 def repeat(world, agents, options, runs, parallel):
     """Let each agent do the task of one world of websites this many times, in turns. Returns the same as `run_trials`, with the agent as the kind."""
-    folder, copies, options = _prepare(agents, options)
-    names, digests = ("agent", "against"), []
-    jobs = [(agent, f"{name}-{number:03}", [Path(world).resolve(), copy, *options])
-            for number in range(1, runs + 1) for agent, name, copy in zip(agents, names, copies)]
+    digest = load_world(world).digest
 
     def keep(name, report):
-        digests.append(report["digest"])
-        if digests[0] != report["digest"]:
+        if report["digest"] != digest:
             raise ChildProcessError(f"The world was changed before {name} ran")
         return walked(report)
-    return _run_all(folder, jobs, len(agents), parallel, "runs", keep)
+    with _records(world, agents, options, {"--runs": runs, "the world": digest}) as (folder, copies, options):
+        jobs = [(agent, f"{name}-{number:03}", [Path(world).resolve(), copy, *options])
+                for number in range(1, runs + 1) for agent, name, copy in zip(agents, ("agent", "against"), copies)]
+        return _run_all(folder, jobs, len(agents), parallel, "runs", keep)
 
 
-def _prepare(agents, options):
-    """A new folder for the records with copies of the agents and the list of packages, so that you can edit yours during the test."""
-    folder = RUNS / f"{time.strftime('test-%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"  # two tests can start in the same second
-    folder.mkdir(parents=True)
+def finish(folder):
+    """The results of this test were shown, so the same command begins a new one."""
+    (folder / UNFINISHED).replace(folder / "setup.json")
+
+
+def _digest(content):
+    return hashlib.sha256(content).hexdigest()
+
+
+@contextlib.contextmanager
+def _records(world, agents, options, size):
+    """A folder for the records with copies of the agents and the list of packages, so that you can edit yours during the test.
+
+    It is the old folder if the same test was stopped and nothing that could change its results is different now.
+    """
+    files, copies, kept = {}, [], []
+    for name, agent in zip(("agent.py", "against.py"), agents):
+        file, _, function = agent.partition(".py:")
+        files[name] = Path(f"{file}.py" if function else file).read_bytes()
+        copies.append((name, ":" * bool(function) + function))
+    for option in options:
+        if option.startswith("--packages="):
+            files["packages.txt"] = Path(option.removeprefix("--packages=")).read_bytes()
+        else:
+            kept.append(option)
+    riftis = b"".join(file.name.encode() + file.read_bytes() for file in sorted(Path(__file__).parent.glob("*.*")))
+    setup = {"test": [world and os.path.abspath(world), *map(os.path.abspath, agents)],
+             "with": dict(option.split("=", 1) for option in kept) | size
+             | {{"agent.py": "the agent", "against.py": "the other agent"}.get(name, "the list of packages"): _digest(content) for name, content in files.items()}
+             | {"Riftis": _digest(riftis), "Python": sys.version}}
+    RUNS.mkdir(parents=True, exist_ok=True)
+    folder, lock = _unfinished(setup)
+    before = any(folder.glob("*.report.json"))
     try:
-        copies = []
-        for name, agent in zip(("agent", "against"), agents):
-            file, _, function = agent.partition(".py:")
-            copy = shutil.copyfile(f"{file}.py" if function else file, folder / f"{name}.py")
-            copies.append(f"--agent={copy}{':' * bool(function)}{function}")
-        options = [f"--packages={shutil.copyfile(option.removeprefix('--packages='), folder / 'packages.txt')}"
-                   if option.startswith("--packages=") else option for option in options]
-    except BaseException:
-        shutil.rmtree(folder)
+        for name, content in files.items():
+            (folder / name).write_bytes(content)
+        if not (folder / UNFINISHED).exists():  # the last file, so a folder that has it is complete
+            (folder / UNFINISHED).write_text(json.dumps(setup, indent=2) + "\n", encoding="utf-8")
+        yield folder, [f"--agent={folder / name}{function}" for name, function in copies], [
+            f"--packages={folder / 'packages.txt'}" if option.startswith("--packages=") else option for option in options]
+    except BaseException as error:
+        lock.close()  # Windows does not delete an open file
+        if not before and not (isinstance(error, KeyboardInterrupt) and any(folder.glob("*.report.json"))):
+            shutil.rmtree(folder)
         raise
-    return folder, copies, options
+    finally:
+        lock.close()
+
+
+def _unfinished(setup):
+    """The newest folder of this test that nobody finished, or else a new one, and the lock that keeps other tests out of it."""
+    changed = []
+    for file in sorted(RUNS.glob(f"test-*/{UNFINISHED}"), reverse=True):
+        try:
+            earlier = json.loads(file.read_text("utf-8"))
+        except (OSError, ValueError):  # finished in this moment, or Riftis was killed before the first run
+            continue
+        if earlier["test"] != setup["test"] or not (lock := _lock(file.parent)):
+            continue
+        names = [name for name in setup["with"] | earlier["with"] if setup["with"].get(name) != earlier["with"].get(name)]
+        if not names and file.exists():
+            return file.parent, lock
+        lock.close()
+        if names and (number := len([*file.parent.glob("*.report.json")])):
+            changed.append(f"This test begins anew. An earlier one was stopped after {number} run{'s' * (number > 1)}, but it cannot go on, because "
+                           f"this is different now: {', '.join(names)}. Its records are in {file.parent}")
+    if changed:
+        print(changed[0], file=sys.stderr)
+    folder = RUNS / f"{time.strftime('test-%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"  # two tests can start in the same second
+    folder.mkdir()
+    if lock := _lock(folder):
+        return folder, lock
+    raise OSError(f"no file can be locked in {folder}, so another test could write into it too")
+
+
+def _lock(folder):
+    """Nothing if another test runs in this folder now, or has just removed it. The system opens the lock by itself if Riftis is killed."""
+    with contextlib.suppress(sqlite3.OperationalError):
+        lock = sqlite3.connect(folder / "lock", timeout=0, autocommit=True)
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+            return lock
+        except BaseException:
+            lock.close()
+            raise
 
 
 def _run_all(folder, jobs, alone, parallel, what, keep):
-    """Do the (kind, name, arguments) jobs. The first `alone` of them run one after the other, before all others."""
+    """Do the (kind, name, arguments) jobs that are not done yet. The first `alone` of them run one after the other, before all others."""
     rows, stopped = [], None
+    for kind, name, _ in jobs:
+        with contextlib.suppress(OSError, ValueError):  # it is not there, is from a changed world, or Riftis was killed while writing it
+            row = kind, name, keep(name, json.loads((folder / f"{name}.report.json").read_text("utf-8")))
+            if not _no_model(row[2]):  # such a run has no result, and the service may work now
+                rows.append(row)
+    if rows:
+        print(f"Going on after {len(rows)} of {len(jobs)} {what} in {folder}. Delete this folder to begin anew", file=sys.stderr)
+    done = {name for _, name, _ in rows}
+    jobs, left = [name for _, name, _ in jobs], [job for job in jobs if job[1] not in done]
 
     def one(kind, name, arguments):
         # Problems with the set-up, such as a missing file, and Docker's progress go straight to the terminal.
@@ -85,19 +170,16 @@ def _run_all(folder, jobs, alone, parallel, what, keep):
     def add(row):
         rows.append(row)
         print(f"{len(rows):>4} of {len(jobs)}  {row[1]:<32}{row[2]['verdict']['outcome']}", file=sys.stderr, flush=True)
-    try:
-        # They may have to download or install something, and they find any mistake in the options.
-        for job in jobs[:alone]:
-            add(one(*job))
-            if _no_model(rows[-1][2]):
-                raise ConnectionError(f"the model service failed in the first run: {rows[-1][2]['problems'][0]['detail']}")
-    except BaseException:
-        shutil.rmtree(folder)
-        raise
+    # They may have to download or install something, and they find any mistake in the options.
+    for job in left[:alone]:
+        row = one(*job)
+        if _no_model(row[2]):
+            raise ConnectionError(f"the model service failed in the first run: {row[2]['problems'][0]['detail']}")
+        add(row)
     with concurrent.futures.ThreadPoolExecutor(parallel) as pool:
         futures = []
         try:
-            for job in jobs[alone:]:
+            for job in left[alone:]:
                 futures.append(pool.submit(one, *job))
             for future in concurrent.futures.as_completed(futures):
                 add(future.result())
@@ -108,8 +190,7 @@ def _run_all(folder, jobs, alone, parallel, what, keep):
                 if not future.cancelled() and not future.exception() and future.result()[1] not in counted:
                     add(future.result())
             stopped = f"{len(rows)} of {len(jobs)} {what} are done. {error}"
-    order = {name: number for number, (_, name, _) in enumerate(jobs)}
-    return folder, sorted(rows, key=lambda row: order[row[1]]), stopped
+    return folder, sorted(rows, key=lambda row: jobs.index(row[1])), stopped
 
 
 def _no_model(result):

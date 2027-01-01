@@ -6,6 +6,7 @@ import json
 import random
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -399,9 +400,15 @@ class Trials(Records):
         self.assertEqual({len(row["said"]["text"]) for _, _, row in rows}, {300})  # all runs of a test stay in memory
 
     def test_two_tests_can_start_in_the_same_second(self):
-        with self.fake(), mock.patch.object(trials.time, "strftime", return_value="test-20261227-135439"):
-            folders = {trials.run_trials(self.agent, [], 1, 1, 4)[0] for _ in range(2)}
-        self.assertEqual([len(list(folder.glob("*.report.json"))) for folder in folders], [10, 10])
+        """The second one begins while the first is running, so it may not go on in its folder."""
+        folders = []
+        def second(name):
+            if len(self.commands) == 3:
+                folders.append(trials.run_trials(self.agent, [], 1, 1, 1)[0])
+            return report("pass", [])
+        with self.fake(answer=second), mock.patch.object(trials.time, "strftime", return_value="test-20261227-135439"):
+            folders.append(trials.run_trials(self.agent, [], 1, 1, 1)[0])
+        self.assertEqual(([len(list(folder.glob("*.report.json"))) for folder in folders], len({*folders}), len(self.commands)), ([10, 10], 2, 20))
 
     def test_a_mistake_in_the_options_stops_before_anything_else_runs(self):
         self.runs.mkdir()
@@ -495,6 +502,7 @@ class Repeating(Records):
         for name in ("new", "old"):
             Path(self.place, f"{name}.py").write_text(f"# {name}")
         self.agents = [f"{self.place / 'new.py'}:go", str(self.place / "old.py")]
+        self.world = self.enterContext(mock.patch.object(trials, "load_world", return_value=mock.Mock(digest="d")))
 
     def fake(self, broken=lambda name: False, answer=lambda name: walk("GET https://a.org/"), meanwhile=lambda name: None):
         def riftis(command, **options):
@@ -517,7 +525,7 @@ class Repeating(Records):
         self.assertEqual(self.commands[0][3:], ["run", Path("some/world").resolve(), f"--agent={folder / 'agent.py'}:go", "--model=m"])
         self.assertEqual(self.commands[1][5], f"--agent={folder / 'against.py'}")
         self.assertTrue(folder.is_absolute())
-        self.assertEqual(sorted(file.name for file in folder.iterdir()), sorted(["agent.py", "against.py", *(f"{name}.report.json" for _, name, _ in rows)]))
+        self.assertEqual(sorted(file.name for file in folder.iterdir()), sorted(["agent.py", "against.py", "lock", "unfinished.json", *(f"{name}.report.json" for _, name, _ in rows)]))
         self.assertEqual((stopped, "6 of 6" in self.errors.getvalue()), (None, True))
 
     def test_the_list_of_packages_is_kept_too(self):
@@ -601,6 +609,241 @@ class Repeating(Records):
             self.assertEqual((end.exception.code, started.called, others.called), (2, False, False))
             self.assertIn(reason, self.errors.getvalue())
             self.errors.truncate(0)
+
+
+class GoingOn(Records):
+    """The same command goes on with a test that was stopped."""
+    EVERY = [f"{name}-00{number}" for number in (1, 2, 3) for name in ("agent", "against")]
+
+    def setUp(self):
+        super().setUp()
+        Path(self.place, "old.py").write_text("# old")
+        Path(self.place, "r.txt").write_text("httpx==1")
+        self.agents, self.packages = [self.agent, str(self.place / "old.py")], f"--packages={self.place / 'r.txt'}"
+        self.world = self.enterContext(mock.patch.object(trials, "load_world", return_value=mock.Mock(digest="d"))).return_value
+
+    def good(self, number=None, **more):
+        return walk("GET https://a.org/", **{"digest": self.world.digest} | more)
+
+    def repeat(self, answer=None, **other):
+        """Do the test. `answer` gives the report of the run that is started as number 1, 2, ..., or raises an error."""
+        self.commands.clear()
+        self.errors.seek(self.errors.truncate(0))
+
+        def riftis(command, **options):
+            self.commands.append(command)
+            return subprocess.CompletedProcess(command, 0, json.dumps((answer or self.good)(len(self.commands))))
+        with mock.patch.object(trials.subprocess, "run", riftis):
+            return trials.repeat("w", **{"agents": self.agents, "options": ["--model=m", self.packages], "runs": 3, "parallel": 1} | other)
+
+    def stop_at(self, last):
+        """Stop a test when this run is started, and give its folder. A few later runs may start before it stops, so they fail too."""
+        def answer(number):
+            if number >= last:
+                raise OSError("Docker is gone")
+            return self.good()
+        folder, rows, stopped = self.repeat(answer)
+        self.assertIn(f"{last - 1} of 6 runs are done. ", stopped)
+        return folder
+
+    def test_finished_runs_are_kept_and_the_others_are_done(self):
+        old = self.stop_at(4)
+        before = {file.name: file.read_bytes() for file in old.glob("*.report.json")}
+        Path(old, "agent.py").write_text("# somebody opened the copy and changed it")
+        folder, rows, stopped = self.repeat(lambda number: self.good(outcome="wrong"), parallel=4)
+        self.assertEqual((folder, [name for _, name, _ in rows], stopped, len(self.commands)), (old, self.EVERY, None, 3))
+        self.assertEqual([row["verdict"]["outcome"] for _, _, row in rows], ["pass"] * 3 + ["wrong"] * 3)
+        self.assertEqual({name: Path(old, name).read_bytes() for name in before}, before)
+        self.assertEqual(Path(old, "agent.py").read_text(), "# mine")
+        self.assertIn(f"Going on after 3 of 6 runs in {old}", self.errors.getvalue())
+        self.assertIn("6 of 6", self.errors.getvalue())
+
+    def test_all_runs_are_done_but_nobody_saw_the_result(self):
+        old, rows, _ = self.repeat()
+        self.assertEqual(self.repeat(), (old, rows, None))
+        self.assertEqual(self.commands, [])
+        trials.finish(old)
+        self.assertNotEqual(self.repeat()[0], old)
+        self.assertEqual((len(self.commands), self.errors.getvalue().count("anew")), (6, 0))
+
+    def test_whatever_has_changed_is_named_and_nothing_is_mixed(self):
+        @contextlib.contextmanager
+        def edited(name):
+            file = self.place / name
+            before = file.read_bytes()
+            file.write_text("edited")
+            yield
+            file.write_bytes(before)
+        program = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for file in Path(trials.__file__).parent.glob("*.*"):
+            shutil.copy(file, program)
+        Path(program, "clock.c").write_text("// another clock")
+        nothing, old = contextlib.nullcontext(), self.stop_at(3)
+        for what, change, other in (
+                ("the agent", edited("my.agent.py"), {}), ("the other agent", edited("old.py"), {}), ("the list of packages", edited("r.txt"), {}),
+                ("the list of packages", nothing, {"options": ["--model=m"]}), ("the world", mock.patch.object(self.world, "digest", "e"), {}),
+                ("--model", nothing, {"options": ["--model=n", self.packages]}), ("--model", nothing, {"options": [self.packages]}),
+                ("--seconds", nothing, {"options": ["--model=m", "--seconds=9", self.packages]}), ("--runs", nothing, {"runs": 4}),
+                ("Riftis", mock.patch.object(trials, "__file__", str(program / "trials.py")), {}), ("Python", mock.patch.object(trials.sys, "version", "3.16"), {})):
+            with self.subTest(what), change:
+                folder, rows, _ = self.repeat(**other)
+                self.assertNotEqual(folder, old)
+                self.assertEqual(len(self.commands), len(rows))
+                self.assertIn(f"stopped after 2 runs, but it cannot go on, because this is different now: {what}. Its records are in {old}\n", self.errors.getvalue())
+                trials.finish(folder)
+        # When everything is as it was, the old test goes on after all, also with a newer one of the same agents that was stopped.
+        with edited("old.py"):
+            newer = self.stop_at(4)
+        self.assertNotEqual(newer, old)
+        folder, _, _ = self.repeat()
+        self.assertEqual((folder, len(self.commands), "anew. An" in self.errors.getvalue()), (old, 4, False))
+
+    def test_another_agent_or_world_is_another_test(self):
+        old = self.stop_at(3)
+        for other in ({"agents": self.agents[::-1]}, {"agents": self.agents[:1]}, {"agents": [f"{self.agent}:go", self.agents[1]]}):
+            with self.subTest(other):
+                folder, _, _ = self.repeat(**other)
+                self.assertNotEqual(folder, old)
+                self.assertNotIn(str(old), self.errors.getvalue())
+
+    def test_the_newest_of_several_stopped_tests_counts(self):
+        folders = []
+        for number in range(3):
+            with mock.patch.object(trials.time, "strftime", return_value=f"test-20270101-00000{number}"), mock.patch.object(trials, "_lock", lambda folder, real=trials._lock: None if folder in folders else real(folder)):
+                folders.append(self.stop_at(3))  # as if all of them had run at the same time
+        self.assertEqual(len({*folders}), 3)
+        self.repeat(runs=4)
+        self.assertIn(f"--runs. Its records are in {folders[2]}\n", self.errors.getvalue())
+        self.assertEqual(self.errors.getvalue().count("anew"), 1)
+        self.assertEqual(self.repeat()[0], folders[2])
+
+    def test_a_test_that_another_process_finishes_in_this_moment(self):
+        old, _, _ = self.repeat()
+        def late(folder, real=trials._lock):
+            if folder == old:
+                trials.finish(old)
+            return real(folder)
+        with mock.patch.object(trials, "_lock", late):
+            folder, _, _ = self.repeat()
+        self.assertNotEqual(folder, old)
+        self.assertEqual((len(self.commands), "anew" in self.errors.getvalue()), (6, False))
+
+    def test_runs_without_a_result_are_done_again(self):
+        """The model service failed in one, the world was changed before another, and Riftis was killed while it wrote two."""
+        failed = {"outcome": "invalid_trial", "reasons": ["model_failed"], "problems": [("The model service failed", "status 500")]}
+        old, _, stopped = self.repeat(lambda number: self.good(**failed if number == 4 else {"digest": "e"} if number == 6 else {}))
+        self.assertIn("5 of 6 runs are done. The world was changed before against-003 ran", stopped)
+        report = Path(old, "agent-002.report.json")
+        report.write_bytes(report.read_bytes()[:-2])
+        Path(old, "against-001.report.json").write_bytes(b"\0" * 900)
+        folder, rows, stopped = self.repeat()
+        self.assertEqual((folder, len(self.commands), stopped), (old, 4, None))
+        self.assertEqual([(name, row["verdict"]["outcome"]) for _, name, row in rows], [(name, "pass") for name in self.EVERY])
+
+    def test_nothing_is_lost_if_going_on_fails_at_once(self):
+        old, failed = self.stop_at(4), {"outcome": "invalid_trial", "reasons": ["model_failed"], "problems": [("The model service failed", "status 500")]}
+        for answer, error in ((lambda number: self.good(**failed), "status 500"), (mock.Mock(side_effect=OSError("no Docker")), "no Docker")):
+            with self.assertRaisesRegex(OSError, error):
+                self.repeat(answer)
+            self.assertEqual(len(self.commands), 1)
+        with self.assertRaises(KeyboardInterrupt):
+            self.repeat(mock.Mock(side_effect=KeyboardInterrupt))
+        folder, _, _ = self.repeat()
+        self.assertEqual((folder, len(self.commands)), (old, 3))
+
+    def test_ctrl_c_before_every_agent_had_its_first_run(self):
+        def second(number):
+            if number == 2:
+                raise KeyboardInterrupt
+            return self.good()
+        with self.assertRaises(KeyboardInterrupt):
+            self.repeat(second)
+        self.repeat()
+        self.assertEqual((len(self.commands), len([*self.runs.iterdir()])), (5, 1))
+        shutil.rmtree(self.runs)
+        with self.assertRaises(KeyboardInterrupt):
+            self.repeat(mock.Mock(side_effect=KeyboardInterrupt))
+        self.assertEqual([*self.runs.iterdir()], [])
+
+    def test_a_disk_that_is_full_or_cannot_lock_files(self):
+        with mock.patch.object(Path, "write_bytes", side_effect=OSError("No space left on device")), self.assertRaisesRegex(OSError, "No space left"):
+            self.repeat()
+        self.assertEqual([*self.runs.iterdir()], [])
+        with mock.patch.object(trials, "_lock", return_value=None), self.assertRaisesRegex(OSError, "no file can be locked"):
+            self.repeat()
+
+    def test_a_folder_that_is_not_complete_is_left_alone(self):
+        for number, text in enumerate(("", '{"test": [', "[" * 9)):
+            Path(self.runs, f"test-2999010{number}").mkdir(parents=True)
+            Path(self.runs, f"test-2999010{number}", "unfinished.json").write_text(text)
+        folder, rows, _ = self.repeat()
+        self.assertEqual((len(rows), folder.name < "test-2999", len([*self.runs.iterdir()])), (6, True, 4))
+
+    def test_the_shopping_worlds_go_on_too(self):
+        again = False
+
+        def riftis(command, **options):
+            self.commands.append(command)
+            return subprocess.CompletedProcess(command, int(len(self.commands) > 5 and not again), json.dumps(report("pass", [])))
+        with mock.patch.object(trials.subprocess, "run", riftis):
+            old, rows, stopped = trials.run_trials(self.agent, [], 1, 1, 1)
+            self.assertEqual((len(rows), "could not run" in stopped), (5, True))
+            again, started = True, len(self.commands)
+            folder, all_rows, stopped = trials.run_trials(self.agent, [], 1, 1, 4)
+            self.assertEqual((folder, len(all_rows), stopped, len(self.commands) - started), (old, 10, None, 5))
+            self.assertEqual(len({command[4] for command in self.commands}), 10)
+            other, _, _ = trials.run_trials(self.agent, [], 1, 2, 4)
+        self.assertNotEqual(other, old)
+        self.assertIn("this is different now: --seed, the shopping worlds. ", self.errors.getvalue())
+
+    def test_killing_it_at_any_moment_does_no_harm(self):
+        """A real process is killed again and again, until one of them comes to the end."""
+        program = f"""import json, subprocess, sys, time
+from pathlib import Path
+from unittest import mock
+from riftis import trials
+def riftis(command, **options):
+    time.sleep(.1)
+    with open({str(self.place / "started.txt")!r}, "a") as file: file.write("x")
+    return subprocess.CompletedProcess(command, 0, json.dumps({self.good(problems=[("Long", "LONG")])!r}).replace("LONG", "x" * 500_000))
+trials.RUNS, trials.load_world, trials.subprocess.run = Path({str(self.runs)!r}), lambda world: mock.Mock(digest="d"), riftis
+folder, rows, stopped = trials.repeat("w", {self.agents!r}, [], 20, 2)
+print(json.dumps([str(folder), [name for _, name, _ in rows], stopped]))
+"""
+        killed = 0
+        for wait in (.45, .5, .55, .6, .65, .7, .8, .9, 1, 60):
+            one = subprocess.Popen([sys.executable, "-c", program], cwd=Path(trials.__file__).parent.parent, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8")
+            with one:
+                try:
+                    said, _ = one.communicate(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    one.kill()
+                    killed += 1
+        folder, names, stopped = json.loads(said)
+        self.assertEqual((names, stopped), ([f"{name}-{number:03}" for number in range(1, 21) for name in ("agent", "against")], None))
+        for name in names:
+            self.assertEqual(len(json.loads(Path(folder, f"{name}.report.json").read_text("utf-8"))["problems"][0]["detail"]), 500_000)
+        self.assertGreater(killed, 2)
+        self.assertLessEqual(len(Path(self.place, "started.txt").read_text()), 40 + 2 * killed)  # only what was running is done again
+
+    def test_the_command_ends_a_test_only_after_showing_it(self):
+        for stopped, left in ((None, "setup.json"), ("3 of 9 runs are done. x", "unfinished.json")):
+            folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            Path(folder, "unfinished.json").write_text("{}")
+            rows, seen = [("a.py", "agent-001", trials.walked(self.good()))], []
+            with self.subTest(left), mock.patch("sys.argv", ["riftis", "test", str(self.place), "--agent", "a.py"]), mock.patch.object(command, "repeat", return_value=(folder, rows, stopped)), \
+                    mock.patch.object(command, "print", lambda *text, **options: seen.append([file.name for file in folder.iterdir()]), create=True), contextlib.suppress(SystemExit):
+                command.main()
+            self.assertEqual((seen, [file.name for file in folder.iterdir()]), ([["unfinished.json"]], [left]))
+            self.assertEqual("The same command goes on from there" in self.errors.getvalue(), bool(stopped))
+
+    def test_a_broken_world_is_refused_before_anything_is_written(self):
+        with mock.patch.object(trials, "load_world", side_effect=ValueError("the folder has no world.json")), self.assertRaises(SystemExit) as end, \
+                mock.patch("sys.argv", ["riftis", "test", str(self.place), "--agent", self.agent]):
+            command.main()
+        self.assertEqual((end.exception.code, self.runs.exists()), (2, False))
+        self.assertIn("riftis: stopped: the folder has no world.json\n", self.errors.getvalue())
 
 
 if __name__ == "__main__":

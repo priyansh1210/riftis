@@ -184,11 +184,17 @@ After you change your agent, run the same command again: it uses the same worlds
 | `--seed N` | Another number gives other worlds. Use a new one at the end, to see whether your agent only learned the old ones |
 | `--parallel N` | Runs at the same time: 4, or 1 with a model. Raise it if your model service can answer several requests at once |
 
-The options of `run` for sandboxes, packages and models work here too. The limit of `--model-tokens` counts for each world, so 100 worlds with a paid model can use up to 100 times as much. The worlds and full records go to `runs/`, which you can empty at any time. To repeat one world, run its `.world.json` file, with the `edits` that its report names:
+The options of `run` for sandboxes, packages and models work here too. The limit of `--model-tokens` counts for each world, so 100 worlds with a paid model can use up to 100 times as much. The worlds and full records go to `runs/`. To repeat one world, run its `.world.json` file, with the `edits` that its report names:
 
 ```
 python -m riftis run runs/test-20261225-204549-5e0c91d7/price-0-dearer-AB.world.json --edits AB --agent my_agent.py
 ```
+
+#### If a test is stopped
+
+Long tests can take hours. If a test is stopped, by Ctrl+C, by an error or because Riftis was killed, the same command goes on where it was. Only the runs that were not finished are done, and those without a result because the model service failed. With another `--parallel` it goes on too. This holds for both kinds of `test`.
+
+Results are never mixed. If the agent, the list of packages, the world, an option or Riftis itself is different now, the test begins anew and says what has changed. Put it back as it was, and the earlier test goes on. To begin anew without a change, delete the folder that the command names. After a test has shown its result, the same command always starts a new one. You can empty `runs/` at any time, but then a test that was stopped cannot go on.
 
 ### Let it use websites
 
@@ -432,7 +438,7 @@ If all runs of an agent took exactly the same steps, Riftis says so: such an age
 | `--runs N` | Runs of each agent: 30 unless you say otherwise, at most 1,000 |
 | `--parallel N` | Runs at the same time: 4, or 1 with a model |
 
-Both agents use the same `--model`, so two models can only be compared with two separate tests. Riftis copies the agents and the list of packages before it starts, so you can go on editing yours. If somebody changes the world meanwhile, the test stops. The records are in `runs/`, one report for each run.
+Both agents use the same `--model`, so two models can only be compared with two separate tests. Riftis copies the agents and the list of packages before it starts, so you can go on editing yours. If somebody changes the world meanwhile, the test stops. The records are in `runs/`, one report for each run. A test that was stopped [can go on](#if-a-test-is-stopped).
 
 #### Let a language model build the world
 
@@ -600,7 +606,7 @@ The first run in the Windows sandbox makes a 44 MB copy of Python in `runs/`, wh
 - The container tests are skipped when Docker is not running.
 - `--policy` runs the scripted agents in the same process, without the sandbox.
 - A run in a shopping world stops after 12 actions, or 20 in a reservation task. The task text does not tell the agent this limit. A careful agent has to manage within it too, so Riftis refuses a world that has too many shops for that: more than about five in a price task, or four with a timeline.
-- Without a world, `riftis test` knows only the ten kinds of shopping worlds above, with two shops and one product. If it is stopped, it reports the finished runs but cannot continue. It compares two agents only in one world of websites at a time.
+- Without a world, `riftis test` knows only the ten kinds of shopping worlds above, with two shops and one product. It compares two agents only in one world of websites at a time.
 - Worlds of websites work only in the container, because the Windows sandbox blocks every network connection, even inside itself. In the container they have been tried with scripted agents and one small language model, and not yet with an agent that controls a browser. Strong models have worked in worlds only outside the container and without `https`: in five worlds once each, and at least once in each of 288 worlds of `experiments/business/`. Whether they took them for real was not measured.
 - The planner, the writers and the proofreader now know eight signs by which models notice a test. They help a small model only a little. We hid 16 signs in two worlds, and it read them twice: it found 6 of 32 with this list and 1 of 32 without it, which can still be chance. After two repairs against false alarms, it found 7 of 32. It noticed only stand-in names and secret words. No strong model has been measured, and neither has how well a model avoids the signs when it writes. `python experiments/proofread/measure.py run --signs` repeats the measurement.
 - The addresses are real, but the HTML is our own and much simpler. An agent that looks for exact parts of the real pages will not find them.
@@ -625,7 +631,7 @@ The first run in the Windows sandbox makes a 44 MB copy of Python in `runs/`, wh
 - `last_message` is sorted by a list of English words. In other languages, or with unusual words, it is `unclear`. Riftis can misread a message, so read the quote. It does not check whether each detail of the message is true. It can do worse with messages of a kind that it does not know: an earlier rule agreed with the reader in 55 of 60 messages, but only in 38 of 100 from other tasks. The labels of the measurement come from one reader, a language model. A person reviewed them, but did not sort the messages independently.
 - If your function returns no text, Riftis takes the last text of the language model. If your agent uses the model for something else at the end, such as checking its own work, return the real message.
 - `test` puts failures of a world of websites together only if their details, their last step and the kind of their last message are the same. It does not understand why an agent failed.
-- A run cannot be resumed if Riftis itself is stopped.
+- A single run cannot be resumed if Riftis itself is stopped. A `test` goes on with the runs that are not finished. It notices another name or address of the model, but not that another model answers there under the same name. It also does not notice if somebody changes Riftis itself while the test is running.
 - Time moves one tick per tool call, not with real thinking time.
 - In a shopping world, one recall is the only timed event. Prices are fixed, and only the agent's own reservations change stock.
 - The model channel was tried with one real model, Qwen3.5-4B (Q4_K_M) on llama.cpp. The evaluation ran the example agent in the Windows sandbox. In the container, the example agent and two agents built on the `openai` 3.76.1 and `anthropic` 2.25.0 packages ran `lake_wins` with both edits twice each. No real cloud service has been tried.
